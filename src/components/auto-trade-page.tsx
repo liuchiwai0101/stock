@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { Bot, LoaderCircle, Radar, RefreshCw } from "lucide-react";
 import { AppNav } from "@/components/app-nav";
+import { ScanReviewPanel } from "@/components/scan-review-panel";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -38,6 +39,7 @@ export function AutoTradePage() {
   const [activity, setActivity] = useState<ActivityItem[]>([]);
   const [horizon, setHorizon] = useState<Horizon>(21);
   const [published, setPublished] = useState<PublishedAutoTrades | null>(null);
+  const [publishedReady, setPublishedReady] = useState(false);
 
   const marks = useMemo(() => {
     const m: Record<string, number> = {};
@@ -51,6 +53,7 @@ export function AutoTradePage() {
   const localFills = book.portfolio.fills;
   const fills = localFills.length > 0 ? localFills : (published?.fills ?? []);
   const showingPublished = localFills.length === 0 && fills.length > 0;
+  const waitingForPublished = localFills.length === 0 && !publishedReady;
 
   useEffect(() => {
     queueMicrotask(() => {
@@ -63,7 +66,10 @@ export function AutoTradePage() {
         }
         setReady(true);
       });
-      void fetchPublishedAutoTrades().then(setPublished);
+      void fetchPublishedAutoTrades().then((rows) => {
+        setPublished(rows);
+        setPublishedReady(true);
+      });
     });
   }, []);
 
@@ -337,10 +343,15 @@ export function AutoTradePage() {
 
         <Card className="bg-[#10161d]">
           <CardHeader className="pb-2">
-            <CardTitle className="text-base">Recent fills</CardTitle>
+            <CardTitle className="text-base">
+              Recent fills{fills.length > 0 ? ` · ${fills.length}` : ""}
+            </CardTitle>
             <CardDescription>
               {showingPublished ? (
-                <>Published paper round from the US scan. This browser has no local fills.</>
+                <>
+                  Published paper round from the US scan. Shown even when auto trade is off and this browser
+                  has no local fills.
+                </>
               ) : (
                 <>
                   Same paper book as Holdings.{" "}
@@ -374,11 +385,15 @@ export function AutoTradePage() {
                 ))}
               </tbody>
             </table>
-            {fills.length === 0 ? (
+            {waitingForPublished ? (
+              <p className="py-6 text-center text-sm text-white/45">Loading published fills…</p>
+            ) : fills.length === 0 ? (
               <p className="py-6 text-center text-sm text-white/45">No fills yet.</p>
             ) : null}
           </CardContent>
         </Card>
+
+        <ScanReviewPanel />
       </main>
     </div>
   );
