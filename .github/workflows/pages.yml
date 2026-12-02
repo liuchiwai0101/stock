@@ -58,6 +58,8 @@ jobs:
 
       - name: Build static site
         run: npm run build:pages
+        env:
+          FORCE_FULL_US_SCAN: "1"
 
       - name: Commit GitHub Pages files
         run: |

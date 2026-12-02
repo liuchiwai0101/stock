@@ -16,10 +16,16 @@ export function CompanyIntroPanel({
 }) {
   const [intro, setIntro] = useState<CompanyIntro | null>(null);
   const [loading, setLoading] = useState(true);
+  const requestKey = `${symbol}\0${name}`;
+  const [loadedKey, setLoadedKey] = useState(requestKey);
+  if (loadedKey !== requestKey) {
+    setLoadedKey(requestKey);
+    setIntro(null);
+    setLoading(true);
+  }
 
   useEffect(() => {
     let alive = true;
-    setLoading(true);
     void fetchCompanyIntro(symbol, name, getMergedChineseNames())
       .then((next) => {
         if (alive) setIntro(next);

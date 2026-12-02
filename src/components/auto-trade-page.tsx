@@ -16,6 +16,7 @@ import {
   type AutoTradeSettings,
 } from "@/lib/auto-trade-settings";
 import { formatMoney, formatPct } from "@/lib/format";
+import { fetchPublishedAutoTrades, type PublishedAutoTrades } from "@/lib/published-data";
 import { runFullUsScan } from "@/lib/run-us-scan";
 import { fetchPublishedUsScan, loadBestPreviewScan, type SavedScan } from "@/lib/scan-cache";
 import { isScanFreshToday, scanFreshnessLabel } from "@/lib/scan-freshness";
@@ -36,6 +37,7 @@ export function AutoTradePage() {
   const [busy, setBusy] = useState(false);
   const [activity, setActivity] = useState<ActivityItem[]>([]);
   const [horizon, setHorizon] = useState<Horizon>(21);
+  const [published, setPublished] = useState<PublishedAutoTrades | null>(null);
 
   const marks = useMemo(() => {
     const m: Record<string, number> = {};
@@ -46,6 +48,9 @@ export function AutoTradePage() {
 
   const freshness = scanFreshnessLabel(scan?.generatedAt);
   const freshToday = isScanFreshToday(scan?.generatedAt);
+  const localFills = book.portfolio.fills;
+  const fills = localFills.length > 0 ? localFills : (published?.fills ?? []);
+  const showingPublished = localFills.length === 0 && fills.length > 0;
 
   useEffect(() => {
     queueMicrotask(() => {
@@ -58,6 +63,7 @@ export function AutoTradePage() {
         }
         setReady(true);
       });
+      void fetchPublishedAutoTrades().then(setPublished);
     });
   }, []);
 
@@ -333,10 +339,16 @@ export function AutoTradePage() {
           <CardHeader className="pb-2">
             <CardTitle className="text-base">Recent fills</CardTitle>
             <CardDescription>
-              Same paper book as Holdings.{" "}
-              <button type="button" className="text-sky-300 hover:underline" onClick={book.reset}>
-                Reset cash
-              </button>
+              {showingPublished ? (
+                <>Published paper round from the US scan. This browser has no local fills.</>
+              ) : (
+                <>
+                  Same paper book as Holdings.{" "}
+                  <button type="button" className="text-sky-300 hover:underline" onClick={book.reset}>
+                    Reset cash
+                  </button>
+                </>
+              )}
             </CardDescription>
           </CardHeader>
           <CardContent className="overflow-x-auto">
@@ -351,7 +363,7 @@ export function AutoTradePage() {
                 </tr>
               </thead>
               <tbody>
-                {[...book.portfolio.fills].reverse().slice(0, 20).map((f) => (
+                {[...fills].reverse().slice(0, 20).map((f) => (
                   <tr key={f.id} className="border-b border-white/6 last:border-0">
                     <td className="py-2 pr-3 text-xs text-white/50">{new Date(f.at).toLocaleString()}</td>
                     <td className="py-2 pr-3 font-medium">{f.side}</td>
@@ -362,7 +374,7 @@ export function AutoTradePage() {
                 ))}
               </tbody>
             </table>
-            {book.portfolio.fills.length === 0 ? (
+            {fills.length === 0 ? (
               <p className="py-6 text-center text-sm text-white/45">No fills yet.</p>
             ) : null}
           </CardContent>
