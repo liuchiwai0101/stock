@@ -1,9 +1,24 @@
-import type { Fill, ModelId } from "@/lib/types";
+import type { Fill, ModelId, Position } from "@/lib/types";
+
+export type PublishedBookPnL = {
+  startingCash: number;
+  cash: number;
+  equity: number;
+  totalPnL: number;
+  totalPnLPct: number;
+  unrealizedPnL: number;
+  realizedPnL: number;
+};
 
 export type PublishedAutoTrades = {
   generatedAt: string;
   scanGeneratedAt: string;
+  autoBuy: boolean;
+  autoSell: boolean;
+  cash: number;
+  positions: Position[];
   fills: Fill[];
+  pnl: PublishedBookPnL;
 };
 
 export type PublishedScoredCall = {

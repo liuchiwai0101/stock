@@ -2,8 +2,11 @@ name: Deploy GitHub Pages
 
 on:
   schedule:
-    # After U.S. cash close (~17:20 ET) and after Asia morning, weekdays.
+    # GitHub Actions cron is UTC. Each run scans, places paper buys and sells,
+    # and writes data/review.json. It does not wait for someone to open the site.
+    # 05:20 Asia/Hong_Kong, Tuesday–Saturday (after the US cash close)
     - cron: "20 21 * * 1-5"
+    # 12:30 Asia/Hong_Kong, Monday–Friday
     - cron: "30 4 * * 1-5"
   push:
     branches:

@@ -9,7 +9,8 @@ import { mapPool } from "../src/lib/scan-pool";
 import { todayCaptureKey } from "../src/lib/scan-history";
 import { dateKeyInTimeZone, CAPTURE_TIMEZONE } from "../src/lib/market-hours";
 import { predictionsFromPriorScan } from "../src/lib/prior-predictions";
-import { buildPublishedAutoTrades, buildPublishedReview } from "../src/lib/published-session";
+import type { PublishedAutoTrades } from "../src/lib/published-data";
+import { advancePublishedBook, buildPublishedReview, portfolioFromPublished } from "../src/lib/published-session";
 import { slimForecastForPublish, type SavedScan } from "../src/lib/scan-cache";
 import type { CompanyForecast, Horizon } from "../src/lib/types";
 import { companiesFromNasdaqFiles, loadUsEquityUniverse } from "../src/lib/us-universe";
@@ -73,19 +74,55 @@ async function loadFullUsSymbols(): Promise<string[]> {
   return parsed.map((company) => company.symbol);
 }
 
+async function readPreviousBook(): Promise<PublishedAutoTrades | null> {
+  for (const path of ["data/auto-trades.json", "docs/data/auto-trades.json"]) {
+    if (!existsSync(path)) continue;
+    try {
+      const parsed = JSON.parse(await readFile(path, "utf8")) as PublishedAutoTrades;
+      if (Array.isArray(parsed.fills)) return parsed;
+    } catch {
+      // Try the next copy.
+    }
+  }
+  return null;
+}
+
+async function quotesForBook(scan: SavedScan, previous: PublishedAutoTrades | null): Promise<CompanyForecast[]> {
+  const bySymbol = new Map(scan.quotes.map((quote) => [quote.symbol, quote]));
+  const held = portfolioFromPublished(previous).positions;
+  for (const position of held) {
+    try {
+      const series = await loadQuote(position.symbol, "5y", { allowSimulated: false });
+      bySymbol.set(position.symbol, runForecast(series, HORIZON, defaultPolicy()));
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "forecast failed";
+      process.stderr.write(`  held ${position.symbol} FAIL ${message}\n`);
+    }
+  }
+  return [...bySymbol.values()];
+}
+
 async function publishSession(scan: SavedScan, prior: SavedScan | null) {
   const now = new Date();
   const today = todayCaptureKey(now);
   const scanDay = dateKeyInTimeZone(new Date(scan.generatedAt), CAPTURE_TIMEZONE);
-  const trades = buildPublishedAutoTrades(scan, now);
+  const previous = await readPreviousBook();
+  const quotes = await quotesForBook(scan, previous);
+  const trades = advancePublishedBook({
+    previous,
+    quotes,
+    scanGeneratedAt: scan.generatedAt,
+    now,
+  });
   if (!trades) {
     throw new Error(
       `Refusing auto-trade fills for scan ${scan.generatedAt} (${scanDay}, Hong Kong today is ${today}).`,
     );
   }
+  const sells = trades.fills.filter((fill) => fill.side === "SELL").length;
   await writeJson("auto-trades.json", trades);
   process.stdout.write(
-    `Wrote ${trades.fills.length} auto-trade fills from ${scan.generatedAt} (${scanDay}).\n`,
+    `Wrote paper book · ${trades.positions.length} open · ${trades.fills.length} fills · ${sells} sells · P&L ${trades.pnl.totalPnL.toFixed(2)} · scan ${scan.generatedAt} (${scanDay}).\n`,
   );
 
   if (!prior?.generatedAt || prior.generatedAt === scan.generatedAt) {

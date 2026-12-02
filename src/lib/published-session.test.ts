@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { MODEL_IDS } from "./adaptive-policy";
 import type { LoggedPrediction } from "./prediction-log";
 import { predictionsFromPriorScan } from "./prior-predictions";
-import { buildPublishedAutoTrades, buildPublishedReview } from "./published-session";
+import { advancePublishedBook, buildPublishedAutoTrades, buildPublishedReview } from "./published-session";
 import type { SavedScan } from "./scan-cache";
 import type { CompanyForecast, ModelId } from "./types";
 
@@ -87,9 +87,29 @@ describe("buildPublishedAutoTrades", () => {
     );
     expect(trades).not.toBeNull();
     expect(trades!.scanGeneratedAt).toBe(FRESH);
+    expect(trades!.autoBuy).toBe(true);
+    expect(trades!.autoSell).toBe(true);
+    expect(trades!.positions.length).toBeGreaterThan(0);
     expect(trades!.fills.length).toBeGreaterThan(0);
+    expect(trades!.pnl.startingCash).toBe(100_000);
     expect(trades!.fills.every((fill) => fill.at === FRESH)).toBe(true);
     expect(new Set(trades!.fills.map((fill) => fill.symbol)).size).toBe(trades!.fills.length);
+  });
+
+  it("sells a restored paper position when the fresh signal is SELL", () => {
+    const bought = buildPublishedAutoTrades(scan(FRESH, [quote({ symbol: "AAPL", last: 100 })]), NOW);
+    const fillsOnly = { ...bought!, positions: [], cash: undefined };
+    const sold = advancePublishedBook({
+      previous: fillsOnly,
+      quotes: [quote({ symbol: "AAPL", signal: "SELL", rawSignal: "SELL", last: 110 })],
+      scanGeneratedAt: FRESH,
+      now: NOW,
+    });
+    expect(sold).not.toBeNull();
+    expect(sold!.positions).toHaveLength(0);
+    expect(sold!.fills.some((fill) => fill.side === "SELL" && fill.symbol === "AAPL")).toBe(true);
+    expect(sold!.pnl.realizedPnL).toBeGreaterThan(0);
+    expect(sold!.pnl.totalPnL).toBeGreaterThan(0);
   });
 });
 
