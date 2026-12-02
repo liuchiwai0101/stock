@@ -3,45 +3,116 @@ import { planAutoTrades } from "@/lib/auto-trade";
 import { DEFAULT_AUTO_TRADE_SETTINGS } from "@/lib/auto-trade-settings";
 import { evaluateHorizon, evaluatePrediction, horizonHitRate, liveHitRate } from "@/lib/evaluate-predictions";
 import { businessDaysBetween } from "@/lib/market-hours";
+import { computeBookPnL } from "@/lib/pnl";
 import type { LoggedPrediction } from "@/lib/prediction-log";
 import { modelHitRates } from "@/lib/prediction-log";
-import type { PublishedAutoTrades, PublishedReview } from "@/lib/published-data";
+import type { PublishedAutoTrades, PublishedBookPnL, PublishedReview } from "@/lib/published-data";
 import type { SavedScan } from "@/lib/scan-cache";
 import { isScanFreshToday } from "@/lib/scan-freshness";
-import { applyTrade, emptyPortfolio } from "@/lib/trading";
+import { applyTrade, emptyPortfolio, STARTING_CASH, type TradeRequest } from "@/lib/trading";
+import type { Fill, Portfolio } from "@/lib/types";
 
-/** Paper fills for a fresh scan. A stale scan, including the 2026-09-09 file, returns null. */
-export function buildPublishedAutoTrades(scan: SavedScan, now = new Date()): PublishedAutoTrades | null {
-  if (!isScanFreshToday(scan.generatedAt, now)) return null;
+const SCHEDULED_SETTINGS = {
+  ...DEFAULT_AUTO_TRADE_SETTINGS,
+  enabled: true,
+  sellOnSellSignal: true,
+};
 
+function publishedPnL(pnl: ReturnType<typeof computeBookPnL>): PublishedBookPnL {
+  return {
+    startingCash: pnl.startingCash,
+    cash: pnl.cash,
+    equity: pnl.equity,
+    totalPnL: pnl.totalPnL,
+    totalPnLPct: pnl.totalPnLPct,
+    unrealizedPnL: pnl.unrealizedPnL,
+    realizedPnL: pnl.realizedPnL,
+  };
+}
+
+/** Restore the shared paper book. Older files stored fills only, so those buys are replayed. */
+export function portfolioFromPublished(published: Partial<PublishedAutoTrades> | null | undefined): Portfolio {
+  if (!published) return emptyPortfolio();
+  const fills = Array.isArray(published.fills) ? published.fills : [];
+  if (Array.isArray(published.positions) && published.positions.length > 0 && typeof published.cash === "number") {
+    return { cash: published.cash, positions: published.positions, fills };
+  }
+  const ordered = [...fills].sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id));
+  let book = emptyPortfolio();
+  for (const fill of ordered) {
+    const result = applyTrade(book, {
+      symbol: fill.symbol,
+      name: fill.name,
+      side: fill.side,
+      shares: fill.shares,
+      price: fill.price,
+      note: fill.note,
+    });
+    if (result.ok) book = result.portfolio;
+  }
+  return { cash: book.cash, positions: book.positions, fills };
+}
+
+/**
+ * Apply the scheduled paper round to the shared book.
+ * A stale scan returns null so yesterday's file is left untouched.
+ * Buys and sells both run. Sells need the open positions carried in that book.
+ */
+export function advancePublishedBook(args: {
+  previous?: Partial<PublishedAutoTrades> | null;
+  quotes: SavedScan["quotes"];
+  scanGeneratedAt: string;
+  now?: Date;
+}): PublishedAutoTrades | null {
+  const now = args.now ?? new Date();
+  if (!isScanFreshToday(args.scanGeneratedAt, now)) return null;
+
+  let book = portfolioFromPublished(args.previous);
   const plan = planAutoTrades({
-    quotes: scan.quotes,
-    scanGeneratedAt: scan.generatedAt,
-    portfolio: emptyPortfolio(),
-    settings: { ...DEFAULT_AUTO_TRADE_SETTINGS, enabled: true },
+    quotes: args.quotes,
+    scanGeneratedAt: args.scanGeneratedAt,
+    portfolio: book,
+    settings: SCHEDULED_SETTINGS,
     requireFreshToday: true,
     now,
   });
-  if (!plan.ok) return null;
-
-  let book = emptyPortfolio();
-  for (const order of [...plan.sells, ...plan.buys]) {
-    const result = applyTrade(book, order);
-    if (result.ok) book = result.portfolio;
+  if (plan.ok) {
+    for (const order of [...plan.sells, ...plan.buys]) {
+      const result = applyTrade(book, order);
+      if (!result.ok) continue;
+      book = stampNewestFill(result.portfolio, order, args.scanGeneratedAt);
+    }
   }
 
-  const fills = book.fills.map((fill) => ({
-    ...fill,
-    id: `auto:${scan.generatedAt}:${fill.side}:${fill.symbol}`,
-    at: scan.generatedAt,
-  }));
-  if (!fills.length) return null;
-
+  const marks = Object.fromEntries(args.quotes.map((quote) => [quote.symbol, quote.last]));
+  const pnl = publishedPnL(computeBookPnL(book, marks, STARTING_CASH));
   return {
     generatedAt: now.toISOString(),
-    scanGeneratedAt: scan.generatedAt,
-    fills,
+    scanGeneratedAt: args.scanGeneratedAt,
+    autoBuy: true,
+    autoSell: true,
+    cash: book.cash,
+    positions: book.positions,
+    fills: book.fills,
+    pnl,
   };
+}
+
+function stampNewestFill(book: Portfolio, order: TradeRequest, scanGeneratedAt: string): Portfolio {
+  const [newest, ...rest] = book.fills;
+  if (!newest) return book;
+  const stamped: Fill = {
+    ...newest,
+    id: `auto:${scanGeneratedAt}:${order.side}:${order.symbol}:${book.fills.length}`,
+    at: scanGeneratedAt,
+    note: order.note ?? newest.note,
+  };
+  return { ...book, fills: [stamped, ...rest] };
+}
+
+/** Paper round from a fresh scan and an empty book. A stale scan returns null. */
+export function buildPublishedAutoTrades(scan: SavedScan, now = new Date()): PublishedAutoTrades | null {
+  return advancePublishedBook({ quotes: scan.quotes, scanGeneratedAt: scan.generatedAt, now });
 }
 
 /** Score earlier suggestions against later prices and retune the ensemble policy. */
