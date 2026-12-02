@@ -62,6 +62,12 @@ try {
   run("npx", ["tsx", "--tsconfig", "tsconfig.json", "scripts/prefetch-us-universe.ts"]);
   run("npx", ["tsx", "--tsconfig", "tsconfig.json", "scripts/prefetch-us-scan.ts"]);
   run("npx", ["tsx", "--tsconfig", "tsconfig.json", "scripts/prefetch-quotes.ts"]);
+  for (const name of ["auto-trades.json", "review.json"]) {
+    const from = join("data", name);
+    if (!existsSync(from)) continue;
+    mkdirSync("public/data", { recursive: true });
+    cpSync(from, join("public/data", name));
+  }
   run("npx", ["next", "build"], {
     GITHUB_PAGES: "true",
     NEXT_PUBLIC_STATIC_DESK: "true",
