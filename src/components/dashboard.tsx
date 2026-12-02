@@ -437,7 +437,7 @@ export function Dashboard({ page = "holdings" }: { page?: DeskPage }) {
     if (page !== "holdings" || liveQuotes.length === 0) return;
     if (verifyStore.tracks.length === 0) return;
     const next = upsertDailySnapshots(liveQuotes);
-    if (next) setVerifyStore(next);
+    if (next) queueMicrotask(() => setVerifyStore(next));
   }, [page, liveQuotes, verifyStore.tracks.length]);
 
   useEffect(() => {
@@ -451,7 +451,7 @@ export function Dashboard({ page = "holdings" }: { page?: DeskPage }) {
     }
     if (Object.keys(marksForPending).length === 0) return;
     const next = evaluatePendingSnapshots(marksForPending);
-    if (next) setVerifyStore(next);
+    if (next) queueMicrotask(() => setVerifyStore(next));
   }, [page, marks]);
 
   function toggleVerifyTrack(q: CompanyForecast) {
