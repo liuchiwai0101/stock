@@ -65,6 +65,9 @@ export async function loadUsEquityUniverse(force = false): Promise<ListedCompany
   }
 
   const [nasdaqText, otherText] = await Promise.all([nasdaqRes.text(), otherRes.text()]);
+  if (/<html/i.test(nasdaqText) || /<html/i.test(otherText)) {
+    throw new Error("U.S. symbol directory was blocked");
+  }
   const merged = new Map<string, ListedCompany>();
   for (const company of [...parseNasdaqListed(nasdaqText), ...parseOtherListed(otherText)]) {
     merged.set(company.symbol, company);
@@ -73,6 +76,18 @@ export async function loadUsEquityUniverse(force = false): Promise<ListedCompany
   cachedSymbols = [...merged.values()].sort((a, b) => a.symbol.localeCompare(b.symbol));
   cachedAt = Date.now();
   return cachedSymbols;
+}
+
+/** Parse the Nasdaq symbol-directory files. Used when node fetch is blocked and curl is not. */
+export function companiesFromNasdaqFiles(nasdaqText: string, otherText: string): ListedCompany[] {
+  if (/<html/i.test(nasdaqText) || /<html/i.test(otherText)) {
+    throw new Error("U.S. symbol directory was blocked");
+  }
+  const merged = new Map<string, ListedCompany>();
+  for (const company of [...parseNasdaqListed(nasdaqText), ...parseOtherListed(otherText)]) {
+    merged.set(company.symbol, company);
+  }
+  return [...merged.values()].sort((a, b) => a.symbol.localeCompare(b.symbol));
 }
 
 export async function usEquitySymbols(): Promise<string[]> {

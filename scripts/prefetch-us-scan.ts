@@ -1,30 +1,156 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { copyFileSync, existsSync } from "node:fs";
+import { promisify } from "node:util";
 import { runForecast } from "../src/lib/forecast";
 import { loadQuote } from "../src/lib/market";
 import { defaultPolicy } from "../src/lib/adaptive-policy";
 import { mapPool } from "../src/lib/scan-pool";
+import { todayCaptureKey } from "../src/lib/scan-history";
+import { dateKeyInTimeZone, CAPTURE_TIMEZONE } from "../src/lib/market-hours";
+import { predictionsFromPriorScan } from "../src/lib/prior-predictions";
+import { buildPublishedAutoTrades, buildPublishedReview } from "../src/lib/published-session";
 import { slimForecastForPublish, type SavedScan } from "../src/lib/scan-cache";
 import type { CompanyForecast, Horizon } from "../src/lib/types";
-import { usEquitySymbols } from "../src/lib/us-universe";
+import { companiesFromNasdaqFiles, loadUsEquityUniverse } from "../src/lib/us-universe";
+
+const execFileAsync = promisify(execFile);
+const MIN_US_SYMBOLS = 2000;
 
 const HORIZON: Horizon = 21;
 const CONCURRENCY = 8;
 const BATCH = 80;
+const SCAN_CANDIDATES = ["data/us-scan.json", "docs/data/us-scan.json", "public/data/us-scan.json"];
 
-async function main() {
-  await mkdir("public/data", { recursive: true });
-  const reuseFrom = ["public/data/us-scan.json", "data/us-scan.json", "docs/data/us-scan.json"];
-  const existing = reuseFrom.find((p) => existsSync(p));
-  if (existing && process.env.FORCE_FULL_US_SCAN !== "1") {
-    if (existing !== "public/data/us-scan.json") {
-      copyFileSync(existing, "public/data/us-scan.json");
+async function readScan(path: string): Promise<SavedScan | null> {
+  try {
+    const parsed = JSON.parse(await readFile(path, "utf8")) as SavedScan;
+    if (!parsed?.generatedAt || !Array.isArray(parsed.quotes)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function writeJson(name: string, value: unknown) {
+  const body = JSON.stringify(value);
+  for (const dir of ["public/data", "data", "docs/data"]) {
+    await mkdir(dir, { recursive: true });
+    await writeFile(`${dir}/${name}`, body);
+  }
+}
+
+async function curlText(url: string): Promise<string> {
+  const { stdout } = await execFileAsync(
+    "curl",
+    ["-fsSL", "--retry", "3", "--retry-delay", "2", "-A", "Mozilla/5.0", url],
+    { maxBuffer: 20 * 1024 * 1024, timeout: 60_000 },
+  );
+  return stdout.toString();
+}
+
+/** Nasdaq's edge blocks node fetch. Curl still receives the symbol directory. */
+async function loadFullUsSymbols(): Promise<string[]> {
+  try {
+    const live = await loadUsEquityUniverse(true);
+    if (live.length >= MIN_US_SYMBOLS) {
+      process.stdout.write(`US directory via fetch: ${live.length} names.\n`);
+      return live.map((company) => company.symbol);
     }
-    process.stdout.write(`Reusing ${existing} (set FORCE_FULL_US_SCAN=1 to rescan).\n`);
+    process.stderr.write(`US directory via fetch returned ${live.length} names.\n`);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "directory failed";
+    process.stderr.write(`US directory via fetch failed: ${message}\n`);
+  }
+
+  const nasdaq = await curlText("https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt");
+  const other = await curlText("https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt");
+  const parsed = companiesFromNasdaqFiles(nasdaq, other);
+  if (parsed.length < MIN_US_SYMBOLS) {
+    throw new Error(`Refusing scan: symbol directory has ${parsed.length} names, need at least ${MIN_US_SYMBOLS}.`);
+  }
+  process.stdout.write(`US directory via curl: ${parsed.length} names.\n`);
+  return parsed.map((company) => company.symbol);
+}
+
+async function publishSession(scan: SavedScan, prior: SavedScan | null) {
+  const now = new Date();
+  const today = todayCaptureKey(now);
+  const scanDay = dateKeyInTimeZone(new Date(scan.generatedAt), CAPTURE_TIMEZONE);
+  const trades = buildPublishedAutoTrades(scan, now);
+  if (!trades) {
+    throw new Error(
+      `Refusing auto-trade fills for scan ${scan.generatedAt} (${scanDay}, Hong Kong today is ${today}).`,
+    );
+  }
+  await writeJson("auto-trades.json", trades);
+  process.stdout.write(
+    `Wrote ${trades.fills.length} auto-trade fills from ${scan.generatedAt} (${scanDay}).\n`,
+  );
+
+  if (!prior?.generatedAt || prior.generatedAt === scan.generatedAt) {
+    process.stdout.write("No earlier scan to score for review.\n");
+    return;
+  }
+  const priorDay = dateKeyInTimeZone(new Date(prior.generatedAt), CAPTURE_TIMEZONE);
+  if (priorDay >= today) {
+    process.stdout.write(`Prior scan ${prior.generatedAt} is not an earlier day. Review left unchanged.\n`);
     return;
   }
 
-  const symbols = await usEquitySymbols();
+  const predictions = predictionsFromPriorScan(prior, now);
+  const marks: Record<string, number> = {};
+  const fresh = new Map(scan.quotes.map((quote) => [quote.symbol, quote.last]));
+  const missing: string[] = [];
+  for (const row of predictions) {
+    const price = fresh.get(row.symbol);
+    if (price && price > 0) marks[row.symbol] = price;
+    else missing.push(row.symbol);
+  }
+  await mapPool(missing, CONCURRENCY, async (symbol) => {
+    try {
+      const series = await loadQuote(symbol, "5d", { allowSimulated: false });
+      const last = series.bars.at(-1)?.close ?? 0;
+      if (last > 0) marks[symbol] = last;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "mark failed";
+      process.stderr.write(`  mark ${symbol} FAIL ${message}\n`);
+    }
+  });
+
+  process.stdout.write(`Review marks ${Object.keys(marks).length}/${predictions.length}.\n`);
+  const review = buildPublishedReview({
+    predictions,
+    marks,
+    today,
+    scanGeneratedAt: scan.generatedAt,
+    priorScanGeneratedAt: prior.generatedAt,
+    priorDate: priorDay,
+    now,
+  });
+  if (!review) {
+    process.stdout.write("No prior calls could be scored. Review file left unchanged.\n");
+    return;
+  }
+  await writeJson("review.json", review);
+  process.stdout.write(
+    `Wrote review: ${review.liveHit.hits}/${review.liveHit.n} scored · live hit ${(review.liveHit.rate * 100).toFixed(0)}% · BUY hurdle ${review.policy.buyHurdleScale.toFixed(2)}× · prior ${priorDay}.\n`,
+  );
+}
+
+async function main() {
+  await mkdir("public/data", { recursive: true });
+  const priorPath = SCAN_CANDIDATES.find((path) => existsSync(path));
+  const prior = priorPath ? await readScan(priorPath) : null;
+  if (priorPath && process.env.FORCE_FULL_US_SCAN !== "1") {
+    if (priorPath !== "public/data/us-scan.json") {
+      copyFileSync(priorPath, "public/data/us-scan.json");
+    }
+    process.stdout.write(`Reusing ${priorPath} (set FORCE_FULL_US_SCAN=1 to rescan). Not writing fills from a reused scan.\n`);
+    return;
+  }
+
+  const symbols = await loadFullUsSymbols();
   const policy = defaultPolicy();
   const buyMap = new Map<string, CompanyForecast>();
   let processed = 0;
@@ -54,6 +180,10 @@ async function main() {
     );
   }
 
+  if (symbols.length > 100 && errors > symbols.length * 0.5) {
+    throw new Error(`Full US scan aborted: ${errors}/${symbols.length} symbols failed. Previous scan left in place.`);
+  }
+
   const quotes = [...buyMap.values()].sort((a, b) => {
     const hit = b.metrics.hitRate - a.metrics.hitRate;
     if (Math.abs(hit) > 1e-9) return hit;
@@ -72,10 +202,10 @@ async function main() {
     quotes,
   };
 
-  await mkdir("public/data", { recursive: true });
-  await writeFile("public/data/us-scan.json", JSON.stringify(scan));
+  await publishSession(scan, prior);
+  await writeJson("us-scan.json", scan);
   process.stdout.write(
-    `Wrote full U.S. scan: ${processed}/${symbols.length} scanned · ${quotes.length} BUY names.\n`,
+    `Wrote full U.S. scan: ${processed}/${symbols.length} scanned · ${quotes.length} BUY names · ${scan.generatedAt}.\n`,
   );
 }
 
